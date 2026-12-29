@@ -25,6 +25,7 @@
   function render(summary, daily, referrers) {
     $('from').value = summary.from;
     $('to').value = summary.to;
+    $('c-visits').textContent = summary.totalBlogVisits == null ? '-' : nf.format(summary.totalBlogVisits);
     $('c-total').textContent = nf.format(summary.totalVisits);
     $('c-search').textContent = nf.format(summary.searchVisits);
     $('c-ratio').textContent = summary.searchRatio.toFixed(1) + '%';

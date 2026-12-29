@@ -115,12 +115,39 @@ export class DashboardQuery {
     return out;
   }
 
+  private async totalBlogVisits(period: { from: string; to: string }): Promise<number | null> {
+    const rows = await this.sql.query(
+      `SELECT stat_date, payload FROM metric_row
+       WHERE metric = 'VISITS' AND row_key = 'all' AND stat_date BETWEEN ? AND ?`,
+      [period.from, period.to]);
+    let sum = 0;
+    let found = false;
+    const seen = new Set<string>();
+    for (const r of rows) {
+      try {
+        const v = Number((JSON.parse(String(r.payload)) as { visit?: unknown }).visit);
+        if (Number.isFinite(v)) {
+          sum += v;
+          found = true;
+          seen.add(String(r.stat_date));
+        }
+      } catch { /* 깨진 행은 건너뛴다 */ }
+    }
+    const snap = await this.todaySnap();
+    if (snap && snap.date >= period.from && snap.date <= period.to && snap.visit !== undefined && !seen.has(snap.date)) {
+      sum += snap.visit;
+      found = true;
+    }
+    return found ? sum : null;
+  }
+
   async summary(period: { from: string; to: string }) {
     const totals = await this.dailyTotals(period.from, period.to);
     const visits = totals.reduce((a, t) => a + t.visits, 0);
     const search = totals.reduce((a, t) => a + t.search, 0);
     return {
       from: period.from, to: period.to, totalVisits: visits, searchVisits: search,
+      totalBlogVisits: await this.totalBlogVisits(period),
       searchRatio: visits === 0 ? 0 : (search * 100) / visits,
       collectedDays: totals.length, totalDays: daysBetween(period.from, period.to) + 1,
       latestDate: await this.latestReferrer(),
