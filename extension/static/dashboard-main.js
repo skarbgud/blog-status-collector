@@ -191,6 +191,11 @@
     setState('loading');
     lockControls(true);
     try {
+      // 기간에 오늘이 포함되면 오늘 유입 스냅샷을 먼저 갱신한다(1분 캐시가 있어 잦은 호출은 방지된다).
+      const todayStr = iso(new Date());
+      if (!params.to || params.to >= todayStr) {
+        try { await get('/api/dashboard/today-refresh', {}); } catch (e) { /* 오프라인·다른 계정 등에서는 저장된 데이터만 표시 */ }
+      }
       const summary = await get('/api/dashboard/summary', params);
       const range = { from: summary.from, to: summary.to };
       // 블로그 지표 섹션(아래 별도 스크립트)이 같은 기간으로 다시 그리도록 알린다.
@@ -247,7 +252,7 @@
 
   document.querySelectorAll('[data-days]').forEach((b) => b.addEventListener('click', async () => {
     setActive(b);
-    // 기준일은 서버가 정한 최근 저장일이다(오늘 기준이 아님). to만 비우고 from을 맞춘다.
+    // 기준일은 최근 저장일(오늘 유입이 있으면 오늘)이다.
     const latest = (await get('/api/dashboard/summary', {})).to;
     const to = new Date(latest + 'T00:00:00');
     const from = new Date(to);

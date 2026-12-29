@@ -209,7 +209,8 @@ async function todayRefresh(): Promise<{ status: number; body: unknown }> {
     todayRun ??= refreshToday({
       sql: db,
       makeClient: (max) => new StatClient({ maxRequests: max, log }),
-      switchAccount: running ? undefined : switchAccount,
+      // 대시보드 자동 새로고침이 수동으로 고른 계정을 다른 계정으로 되돌리지 않게, 여기서는 전환하지 않는다.
+      // (다른 계정 전환은 팝업의 "지금 수집" 또는 계정 선택 드롭다운으로 수행)
       log,
     }).finally(() => { todayRun = null; });
     await todayRun;

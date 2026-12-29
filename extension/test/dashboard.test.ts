@@ -6,6 +6,8 @@ import { DashboardQuery } from '../src/core/dashboard-query.js';
 import { computeTrends, trendKey } from '../src/core/keyword-trends.js';
 import { ImportError, importExport } from '../src/core/importer.js';
 import { SqlMetricStore } from '../src/core/store.js';
+import { setSetting } from '../src/core/sql.js';
+import { TODAY_KEY } from '../src/core/today.js';
 
 const ref = (statDate: string, referrerName: string, searchEngine: boolean, visits: number) =>
   ({ statDate, referrerName, searchEngine, visits, ratio: 0, collectedAt: '2026-11-21T00:00:00Z' });
@@ -137,4 +139,57 @@ test('세션 자리: 로그인이 필요하면 EXPIRED', async () => {
   const r = await q.handle('session', {}, status);
   assert.equal((r.body as { state: string }).state, 'EXPIRED');
   assert.equal(((await q.handle('session', {}, null)).body as { state: string }).state, 'OK');
+});
+
+test('오늘 스냅샷 병합: 신생 블로그는 오늘만 보이고, 기존 블로그는 어제까지 확정분과 함께 오늘까지 이어진다', async () => {
+  const today = '2026-11-21';
+  const snap = JSON.stringify({
+    date: today, fetchedAt: '2026-11-21T03:00:00Z',
+    rows: [
+      { date: today, referrer: '검색B', searchEngine: true, visits: 4, ratio: 80 },
+      { date: today, referrer: '사이트T', searchEngine: false, visits: 1, ratio: 20 },
+    ],
+    queries: [{ date: today, referrer: '검색B', query: '오늘검색어', visits: 4, ratio: 100 }],
+    urls: [{ date: today, referrer: '사이트T', url: 'https://example.com/t', visits: 1, ratio: 100 }],
+    urlsComplete: true,
+  });
+
+  // 1) 신생 블로그: 확정 데이터 0건 + 오늘 스냅샷만 있어도 개요/유입분석/검색어에 바로 나온다.
+  const emptySql = await memoryDb();
+  const emptyQ = new DashboardQuery(emptySql, () => today);
+  assert.equal((await emptyQ.period({})).to, today, '데이터가 없어도 기본 종료일은 오늘이다');
+  await setSetting(emptySql, TODAY_KEY, snap);
+  const newSummary = await emptyQ.summary(await emptyQ.period({}));
+  assert.equal(newSummary.to, today);
+  assert.equal(newSummary.latestDate, today);
+  assert.equal(newSummary.collectedDays, 1);
+  assert.equal(newSummary.totalVisits, 5);
+  assert.equal(newSummary.searchVisits, 4);
+  assert.equal((await emptyQ.queries(await emptyQ.period({}), 10)).items[0]?.query, '오늘검색어');
+  assert.equal((await emptyQ.referrerDetails(await emptyQ.period({}))).total, 5);
+
+  // 2) 기존 블로그: 어제(11/20) 확정분 + 오늘(11/21) 스냅샷이 매끄럽게 합쳐진다.
+  const { sql, q } = await loaded();
+  await setSetting(sql, TODAY_KEY, snap);
+  const p = await q.period({});
+  assert.equal(p.to, today);
+  const s = await q.summary(p);
+  assert.equal(s.collectedDays, 3);
+  assert.equal(s.totalVisits, 12); // 기존 7 + 오늘 5
+  assert.equal(s.searchVisits, 10); // 기존 6 + 오늘 4
+  const refs = await q.referrers(p, 10);
+  assert.equal(refs.find((r) => r.name === '검색B')?.visits, 10); // 기존 6 + 오늘 4
+  const daily = await q.daily({ from: '2026-11-19', to: today });
+  assert.deepEqual(daily, [
+    { date: '2026-11-19', visits: 5, searchVisits: 4 },
+    { date: '2026-11-20', visits: 2, searchVisits: 2 },
+    { date: '2026-11-21', visits: 5, searchVisits: 4 },
+  ]);
+
+  // 3) 확정 표에 이미 오늘 행이 있으면 스냅샷을 중복 합산하지 않는다.
+  await sql.query(
+    `INSERT INTO referrer_daily (stat_date, referrer_name, search_engine, visits, ratio, collected_at)
+     VALUES ('2026-11-21', '검색B', 1, 9, 100, '2026-11-22T00:00:00Z')`);
+  const afterConfirmed = await q.summary(p);
+  assert.equal(afterConfirmed.totalVisits, 16); // 기존 7 + 확정 오늘 9
 });

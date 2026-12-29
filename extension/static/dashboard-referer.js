@@ -296,8 +296,7 @@
       data = details;
       $('r-range').textContent = '오늘 ' + details.date + ' · ' + hm(details.fetchedAt) + ' 기준 · 유입 ' + nf.format(details.total)
         + '회 · 유입처 ' + details.referrers.length + '곳';
-      $('r-note').textContent = '오늘은 네이버가 아직 집계 중이라 숫자가 계속 바뀌어요. 확정값은 내일 수집에서 다시 받아요.'
-        + (details.urlsComplete ? '' : ' 일부 유입처의 상세 URL을 받지 못했어요. 새로고침하면 다시 받아요.');
+      $('r-note').textContent = details.urlsComplete ? '' : '일부 유입처의 상세 URL을 받지 못했어요. 새로고침하면 다시 받아요.';
       render();
       renderPlaces(places);
     } catch (e) {
