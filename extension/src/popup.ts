@@ -6,6 +6,10 @@ const rowsEl = document.getElementById('rows') as HTMLElement;
 const progressEl = document.getElementById('progress') as HTMLElement;
 const btn = document.getElementById('run') as HTMLButtonElement;
 const planEl = document.getElementById('plan') as HTMLElement;
+const accountBox = document.getElementById('account-box') as HTMLElement;
+const accountSelect = document.getElementById('account-select') as HTMLSelectElement;
+let lastAccountSig = '';
+let switching = false;
 const REASON: Record<string, string> = {
   busy: '자동 수집이 돌고 있습니다. 끝난 뒤 다시 누르세요.',
   maintenance: '백업 복원이나 가져오기가 진행 중입니다. 끝난 뒤 다시 누르세요.',
@@ -50,7 +54,30 @@ async function ensureOffscreen(): Promise<void> {
   if (!r.ok) throw new Error(r.error);
 }
 
+function syncAccounts(s: StatusReply): void {
+  const accounts = s.accounts ?? [];
+  const show = accounts.length >= 2;
+  accountBox.hidden = !show;
+  if (!show) return;
+  const sig = accounts.map((a) => a.blogId).join('\0');
+  if (sig !== lastAccountSig) {
+    lastAccountSig = sig;
+    accountSelect.replaceChildren(...accounts.map((a) => {
+      const opt = document.createElement('option');
+      opt.value = a.blogId;
+      opt.textContent = a.blogId;
+      return opt;
+    }));
+  }
+  const active = s.activeBlogId ?? s.stored?.blogId ?? '';
+  if (active && accountSelect.value !== active && document.activeElement !== accountSelect) {
+    accountSelect.value = active;
+  }
+  accountSelect.disabled = !!s.progress || switching;
+}
+
 function render(s: StatusReply): void {
+  syncAccounts(s);
   const out: HTMLElement[] = [];
   if (s.error || !s.stored) {
     out.push(line('상태', 'DB를 열지 못했습니다: ' + (s.error ?? '알 수 없음'), 'bad'));
@@ -121,6 +148,24 @@ btn.addEventListener('click', async () => {
     rowsEl.prepend(line('수집', '시작하지 못했습니다: ' + String(e), 'bad'));
   }
   await refresh();
+});
+
+accountSelect.addEventListener('change', async () => {
+  const blogId = accountSelect.value;
+  if (!blogId) return;
+  switching = true;
+  accountSelect.disabled = true;
+  try {
+    const r = (await chrome.runtime.sendMessage({ target: 'offscreen', type: 'switch-account', blogId })) as
+      { error?: string } | undefined;
+    if (r?.error) throw new Error(r.error);
+  } catch (e) {
+    rowsEl.prepend(line('계정 전환', '실패했습니다: ' + String(e), 'bad'));
+  } finally {
+    switching = false;
+  }
+  await refresh();
+  await estimate();
 });
 
 document.getElementById('open-dash')!.addEventListener('click', () => {

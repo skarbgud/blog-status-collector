@@ -33,6 +33,11 @@ export class Db implements Sql {
     await this.send({ tx: stmts });
   }
 
+  /** 다른 계정의 DB 파일로 전환한다. 전환 실패 시 기존 파일로 유지된다. */
+  async switchFile(file: string): Promise<void> {
+    await this.send({ op: 'switch', file });
+  }
+
   /** DB 파일 전체(백업). */
   async exportFile(): Promise<Uint8Array> {
     return (await this.send({ op: 'export' })).bytes!;

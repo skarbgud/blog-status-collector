@@ -36,4 +36,58 @@
       return json(500, { message: String(e) });
     }
   };
+
+  // 다중 계정 전환: 저장된 계정이 2개 이상이면 사이드바에 선택기를 보여 주고, 전환 시 페이지를 새로 읽는다.
+  async function initAccountSwitcher(): Promise<void> {
+    const box = document.getElementById('account-switcher');
+    const sel = document.getElementById('account-select') as HTMLSelectElement | null;
+    if (!box || !sel) return;
+    try {
+      await ensureOffscreen();
+      const info = (await chrome.runtime.sendMessage({ target: 'offscreen', type: 'list-accounts' })) as
+        { activeBlogId: string | null; accounts: { blogId: string }[] } | undefined;
+      const accounts = info?.accounts ?? [];
+      if (accounts.length < 2) {
+        box.hidden = true;
+        return;
+      }
+      sel.replaceChildren(...accounts.map((a) => {
+        const opt = document.createElement('option');
+        opt.value = a.blogId;
+        opt.textContent = a.blogId;
+        return opt;
+      }));
+      if (info?.activeBlogId) sel.value = info.activeBlogId;
+      box.hidden = false;
+      sel.onchange = async () => {
+        const blogId = sel.value;
+        if (!blogId) return;
+        sel.disabled = true;
+        try {
+          const r = (await chrome.runtime.sendMessage({ target: 'offscreen', type: 'switch-account', blogId })) as
+            { error?: string } | undefined;
+          if (r?.error) throw new Error(r.error);
+          location.reload();
+        } catch (e) {
+          sel.disabled = false;
+          if (info?.activeBlogId) sel.value = info.activeBlogId;
+          alert('계정을 바꾸지 못했습니다: ' + (e instanceof Error ? e.message : String(e)));
+        }
+      };
+    } catch {
+      box.hidden = true;
+    }
+  }
+
+  chrome.runtime.onMessage.addListener((msg: { target?: string; type?: string }) => {
+    if (msg?.target === 'dashboard' && msg.type === 'account-changed') {
+      location.reload();
+    }
+  });
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', () => { void initAccountSwitcher(); });
+  } else {
+    void initAccountSwitcher();
+  }
 })();

@@ -2,6 +2,7 @@
 // 서비스 워커(트리거), 팝업, 대시보드, 옵션 페이지는 이 문서에 메시지를 보낸다.
 // 수집 요청에는 결과를 기다리지 않고 바로 답한다.
 import { Db } from './db.js';
+import { AccountRegistry, DEFAULT_DB_FILE, type AccountEntry } from './core/accounts.js';
 import {
   DEFAULT_DAILY_CAP, hasCap, REFETCH_DEFAULT_DAYS, REFETCH_MAX_DAYS, S, estimateRound, runCollection, type Outcome, type RunReport,
 } from './core/collector.js';
@@ -10,7 +11,7 @@ import { fromBase64, looksLikeSqlite, toBase64 } from './core/base64.js';
 import { importExport } from './core/importer.js';
 import { BudgetExceededError, SessionExpiredError, StatClient, kstDate } from './core/naver.js';
 import { migrate } from './core/schema.js';
-import { getSetting, setSetting } from './core/sql.js';
+import { deleteSetting, getSetting, setSetting } from './core/sql.js';
 import { readStatus, type StoredStatus } from './core/status.js';
 import { refreshToday, remainingToday } from './core/today.js';
 import { DURATION_UNITS, fetchLiveDurations, postsInRange, type DurationUnit } from './core/post-duration.js';
@@ -18,12 +19,66 @@ import { creatorSigner, ensureCreatorReferer } from './core/creator.js';
 import { isDate } from './core/dates.js';
 
 const db = new Db();
-let ready = migrate(db);
+const registry = new AccountRegistry(localStorage);
+let currentDbFile = DEFAULT_DB_FILE;
+let currentBlogId: string | null = null;
+let ready = initAccounts();
 void navigator.storage.persist().catch(() => false);
 const query = new DashboardQuery(db, () => kstDate(0));
 
+async function initAccounts(): Promise<void> {
+  await migrate(db);
+  // 기존 단일 DB(/blogstat.sqlite3)에 이미 수집된 계정이 있으면 레지스트리에 그대로 등록한다.
+  if (registry.list().length === 0) {
+    const legacyBlog = await getSetting(db, S.blogId);
+    if (legacyBlog) {
+      registry.registerLegacy(legacyBlog);
+      currentBlogId = legacyBlog;
+      return;
+    }
+  }
+  const targetFile = registry.activeFile();
+  if (targetFile !== currentDbFile) {
+    await db.switchFile(targetFile);
+    currentDbFile = targetFile;
+    await migrate(db);
+  }
+  currentBlogId = registry.activeBlogId() ?? (await getSetting(db, S.blogId));
+}
+
+function broadcastAccountChanged(blogId: string | null): void {
+  chrome.runtime.sendMessage({ target: 'dashboard', type: 'account-changed', blogId }).catch(() => {});
+}
+
+/**
+ * 지정한 블로그 계정의 DB 파일로 전환한다.
+ * 없으면 새 파일을 배정해 스키마를 만들고, 전환 시 메모리 캐시와 이전 계정의 상태를 비운다.
+ */
+async function switchAccount(blogId: string): Promise<Db> {
+  const entry = registry.ensure(blogId);
+  if (entry.file !== currentDbFile) {
+    await db.switchFile(entry.file);
+    currentDbFile = entry.file;
+    await migrate(db);
+  }
+  if ((await getSetting(db, S.blogId)) === null) {
+    await setSetting(db, S.blogId, blogId);
+  }
+  await deleteSetting(db, S.otherAccount);
+  registry.setActive(blogId);
+  currentBlogId = blogId;
+  durationCache.clear();
+  lastReport = null;
+  badge('done');
+  broadcastAccountChanged(blogId);
+  return db;
+}
+
 export interface Progress { trigger: string; startedAt: string; requests: number; maxRequests: number; message: string }
-export interface StatusReply { stored: StoredStatus | null; progress: Progress | null; lastReport: RunReport | null; error?: string }
+export interface StatusReply {
+  stored: StoredStatus | null; progress: Progress | null; lastReport: RunReport | null;
+  activeBlogId: string | null; accounts: AccountEntry[]; error?: string;
+}
 
 let running: Promise<RunReport> | null = null;
 let progress: Progress | null = null;
@@ -54,8 +109,16 @@ function start(trigger: string, manual: boolean, refetchDays: number): 'started'
       manual,
       refetchDays,
       makeClient: (max) => (client = new StatClient({ maxRequests: max, log })),
+      switchAccount,
       log,
     });
+    // 첫 수집으로 새 블로그가 묶였을 때 레지스트리에 반영한다.
+    const active = await getSetting(db, S.blogId);
+    if (active && (!registry.find(active) || registry.activeBlogId() !== active)) {
+      registry.ensure(active);
+      registry.setActive(active);
+      currentBlogId = active;
+    }
     lastReport = report;
     badge(report.outcome);
     return report;
@@ -101,9 +164,10 @@ async function status(): Promise<StatusReply> {
   const max = client && Number.isFinite(client.maxRequests) ? client.maxRequests : 0;
   const p = progress && client ? { ...progress, requests: client.requestsUsed, maxRequests: max } : progress;
   try {
-    return { stored: await stored(), progress: p, lastReport };
+    const st = await stored();
+    return { stored: st, progress: p, lastReport, activeBlogId: currentBlogId ?? st.blogId, accounts: registry.list() };
   } catch (e) {
-    return { stored: null, progress: p, lastReport, error: String(e) };
+    return { stored: null, progress: p, lastReport, activeBlogId: currentBlogId, accounts: registry.list(), error: String(e) };
   }
 }
 
@@ -121,7 +185,7 @@ async function exclusive<T>(work: () => Promise<T>): Promise<T> {
 
 type Msg = {
   target?: string; type?: string; trigger?: string; name?: string; params?: Record<string, string>; data?: unknown;
-  base64?: string; cap?: number; days?: number;
+  base64?: string; cap?: number; days?: number; blogId?: string;
 };
 
 /** "지금 수집"(다시 받기) 전에 보여 줄 어림값. 요청은 보내지 않는다. */
@@ -142,8 +206,12 @@ async function todayRefresh(): Promise<{ status: number; body: unknown }> {
   if (maintenance) return { status: 409, body: { message: '복원·가져오기 중이에요. 끝난 뒤 다시 눌러 주세요.' } };
   await ready;
   try {
-    todayRun ??= refreshToday({ sql: db, makeClient: (max) => new StatClient({ maxRequests: max, log }), log })
-      .finally(() => { todayRun = null; });
+    todayRun ??= refreshToday({
+      sql: db,
+      makeClient: (max) => new StatClient({ maxRequests: max, log }),
+      switchAccount: running ? undefined : switchAccount,
+      log,
+    }).finally(() => { todayRun = null; });
     await todayRun;
   } catch (e) {
     const message = e instanceof SessionExpiredError ? '네이버 로그인이 필요해요. 크롬에서 네이버에 로그인한 뒤 다시 눌러 주세요.'
@@ -167,7 +235,7 @@ async function postDuration(params: Record<string, string>): Promise<{ status: n
   const from = params.from ?? '';
   const to = params.to ?? '';
   if (!isDate(from) || !isDate(to) || from > to) return { status: 400, body: { message: '기간이 잘못됐어요.' } };
-  const key = unit + '|' + from + '|' + to;
+  const key = (currentBlogId ?? '') + '|' + unit + '|' + from + '|' + to;
   const hit = durationCache.get(key);
   if (hit && params.refresh !== '1' && Date.now() - hit.at < DURATION_CACHE_MS) return { status: 200, body: hit.body };
   let run = durationRuns.get(key);
@@ -219,8 +287,24 @@ const handlers: Record<string, Handler> = {
     await db.importFile(bytes);
     ready = migrate(db); // 예전 버전 백업이면 스키마를 올린다
     await ready;
+    const restoredBlog = await getSetting(db, S.blogId);
+    if (restoredBlog && registry.list().length === 0) {
+      registry.registerLegacy(restoredBlog);
+      currentBlogId = restoredBlog;
+    }
+    durationCache.clear();
     lastReport = null;
     return { stored: await stored() };
+  }),
+  'list-accounts': async () => {
+    await ready;
+    return { activeBlogId: currentBlogId, accounts: registry.list() };
+  },
+  'switch-account': (m) => exclusive(async () => {
+    const target = typeof m.blogId === 'string' ? m.blogId.trim() : '';
+    if (!target || !registry.find(target)) throw new Error('등록되지 않은 계정입니다.');
+    await switchAccount(target);
+    return { activeBlogId: currentBlogId, accounts: registry.list(), stored: await stored() };
   }),
   'import-json': (m) => exclusive(async () => ({ result: await importExport(db, m.data) })),
   'estimate-refetch': async (m): Promise<RefetchEstimate> => {

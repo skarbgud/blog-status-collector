@@ -6,7 +6,7 @@
 import { DEFAULT_DAILY_CAP, S, hasCap } from './collector.js';
 import { BudgetExceededError, SessionExpiredError, USER_INFO_PATH, kstDate, parseBlogId, type StatClient } from './naver.js';
 import { fetchRefererDay, type RefererRow, type RefererUrlRow, type SearchQueryRow } from './referer.js';
-import { getSetting, setSetting, type Sql } from './sql.js';
+import { deleteSetting, getSetting, setSetting, type Sql } from './sql.js';
 
 export const TODAY_KEY = 'today_referer';
 /** 이보다 최근에 받았으면 다시 부르지 않고 저장된 값을 쓴다(버튼 연타·화면 전환마다 요청이 나가지 않게). */
@@ -46,16 +46,18 @@ export interface TodayDeps {
   makeClient(maxRequests: number): StatClient;
   now?: Date;
   log?: (level: 'info' | 'warn', message: string) => void;
+  /** 다른 블로그 계정이 로그인돼 있을 때 호출해 그 계정의 DB로 전환한다. 없으면 기존처럼 오류를 던진다. */
+  switchAccount?(blogId: string): Promise<Sql>;
 }
 
 /** 오늘 유입을 네이버에서 받아 저장한다. 1분 안에 받았으면 요청 없이 저장된 값을 돌려준다. */
 export async function refreshToday(deps: TodayDeps): Promise<TodaySnapshot> {
-  const { sql } = deps;
+  let sql = deps.sql;
   const now = deps.now ?? new Date();
   const today = kstDate(0, now);
   const log = deps.log ?? (() => {});
   const prev = await readToday(sql);
-  if (prev && prev.date === today && now.getTime() - Date.parse(prev.fetchedAt) < TODAY_MIN_INTERVAL_MS) return prev;
+  if (prev && prev.date === today && now.getTime() - Date.parse(prev.fetchedAt) < TODAY_MIN_INTERVAL_MS && !deps.switchAccount) return prev;
 
   const remaining = await remainingToday(sql, today);
   if (remaining <= 0) throw new BudgetExceededError('오늘 요청 상한을 다 써서 오늘 유입을 받을 수 없어요.');
@@ -67,7 +69,21 @@ export async function refreshToday(deps: TodayDeps): Promise<TodaySnapshot> {
     const blogId = info.status === 200 ? parseBlogId(info.body) : null;
     if (!blogId) throw new SessionExpiredError('네이버에 로그인한 뒤 다시 눌러 주세요.');
     const bound = await getSetting(sql, S.blogId);
-    if (bound !== null && bound !== blogId) throw new Error('처음 수집한 블로그와 다른 계정으로 로그인돼 있어요. 원래 계정으로 로그인해 주세요.');
+    if (bound !== null && bound !== blogId) {
+      if (!deps.switchAccount) {
+        throw new Error('처음 수집한 블로그와 다른 계정으로 로그인돼 있어요. 원래 계정으로 로그인해 주세요.');
+      }
+      sql = await deps.switchAccount(blogId);
+      const switchedPrev = await readToday(sql);
+      if (switchedPrev && switchedPrev.date === today && now.getTime() - Date.parse(switchedPrev.fetchedAt) < TODAY_MIN_INTERVAL_MS) {
+        return switchedPrev;
+      }
+      const switchedRemaining = await remainingToday(sql, today);
+      if (switchedRemaining <= 0) throw new BudgetExceededError('오늘 요청 상한을 다 써서 오늘 유입을 받을 수 없어요.');
+    } else if (prev && prev.date === today && now.getTime() - Date.parse(prev.fetchedAt) < TODAY_MIN_INTERVAL_MS) {
+      return prev;
+    }
+    await deleteSetting(sql, S.otherAccount);
 
     const day = await fetchRefererDay(client, today, 100, log, true, true);
     const snap: TodaySnapshot = {

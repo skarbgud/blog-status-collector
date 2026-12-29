@@ -22,10 +22,18 @@
   .links { display:flex; gap:8px; } .links button { margin-top:8px; }
   button.sec { background:transparent; color:var(--fg); border:1px solid var(--line); }
   .note { margin:10px 0 0; color:var(--muted); font-size:12px; }
+  #account-box { display:flex; align-items:center; gap:8px; margin-bottom:10px; }
+  #account-box[hidden] { display:none; }
+  #account-box label { font-weight:600; color:var(--muted); white-space:nowrap; }
+  #account-select { flex:1; min-width:0; padding:5px 8px; font:inherit; color:var(--fg); background:var(--bg); border:1px solid var(--line); border-radius:6px; }
 </style>
 </head>
 <body>
   <h1>블로그 통계</h1>
+  <div id="account-box" hidden>
+    <label for="account-select">계정</label>
+    <select id="account-select"></select>
+  </div>
   <div id="rows"></div>
   <div id="progress" hidden></div>
   <button id="run">지금 수집 (어제 다시 받기)</button>
