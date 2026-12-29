@@ -66,14 +66,34 @@ export class DashboardQuery {
 
   // ---- 유입경로·검색어 (DashboardService) ----
 
-  private async latestReferrer(): Promise<string | null> {
+  private async todaySnap(): Promise<TodaySnapshot | null> {
+    const snap = await readToday(this.sql);
+    return snap && snap.date === this.today() ? snap : null;
+  }
+
+  private async latestConfirmedReferrer(): Promise<string | null> {
     const v = (await this.sql.query('SELECT MAX(stat_date) AS d FROM referrer_daily'))[0]?.d;
     return v === null || v === undefined ? null : String(v);
   }
 
+  private async latestReferrer(): Promise<string | null> {
+    const confirmed = await this.latestConfirmedReferrer();
+    const snap = await this.todaySnap();
+    if (snap && (confirmed === null || snap.date > confirmed)) return snap.date;
+    return confirmed;
+  }
+
+  /** 기간 안에 오늘 스냅샷을 합칠 수 있으면 반환한다(이미 확정 표에 오늘 행이 있으면 중복 합산하지 않는다). */
+  private async todayForPeriod(period: { from: string; to: string }): Promise<TodaySnapshot | null> {
+    const snap = await this.todaySnap();
+    if (!snap || snap.date < period.from || snap.date > period.to) return null;
+    const exists = (await this.sql.query('SELECT 1 AS ok FROM referrer_daily WHERE stat_date = ? LIMIT 1', [snap.date])).length > 0;
+    return exists ? null : snap;
+  }
+
   async period(p: Record<string, string>): Promise<{ from: string; to: string }> {
     const from = dateParam(p, 'from');
-    const to = dateParam(p, 'to') ?? (await this.latestReferrer()) ?? addDays(this.today(), -1);
+    const to = dateParam(p, 'to') ?? (await this.latestReferrer()) ?? this.today();
     const start = from ?? addDays(to, -(DEFAULT_DAYS - 1));
     if (start > to) throw new BadRequest('from이 to보다 늦습니다: ' + start + ' > ' + to);
     if (daysBetween(start, to) + 1 > MAX_DAYS) throw new BadRequest('조회 기간은 최대 ' + MAX_DAYS + '일입니다.');
@@ -84,7 +104,41 @@ export class DashboardQuery {
     const rows = await this.sql.query(
       `SELECT stat_date, SUM(visits) AS visits, SUM(CASE WHEN search_engine = 1 THEN visits ELSE 0 END) AS search
        FROM referrer_daily WHERE stat_date BETWEEN ? AND ? GROUP BY stat_date ORDER BY stat_date`, [from, to]);
-    return rows.map((r) => ({ date: String(r.stat_date), visits: Number(r.visits), search: Number(r.search) }));
+    const out = rows.map((r) => ({ date: String(r.stat_date), visits: Number(r.visits), search: Number(r.search) }));
+    const snap = await this.todayForPeriod({ from, to });
+    if (snap && snap.rows.length > 0) {
+      const visits = snap.rows.reduce((a, r) => a + r.visits, 0);
+      const search = snap.rows.reduce((a, r) => a + (r.searchEngine ? r.visits : 0), 0);
+      out.push({ date: snap.date, visits, search });
+      out.sort((a, b) => cmp(a.date, b.date));
+    }
+    return out;
+  }
+
+  private async totalBlogVisits(period: { from: string; to: string }): Promise<number | null> {
+    const rows = await this.sql.query(
+      `SELECT stat_date, payload FROM metric_row
+       WHERE metric = 'VISITS' AND row_key = 'all' AND stat_date BETWEEN ? AND ?`,
+      [period.from, period.to]);
+    let sum = 0;
+    let found = false;
+    const seen = new Set<string>();
+    for (const r of rows) {
+      try {
+        const v = Number((JSON.parse(String(r.payload)) as { visit?: unknown }).visit);
+        if (Number.isFinite(v)) {
+          sum += v;
+          found = true;
+          seen.add(String(r.stat_date));
+        }
+      } catch { /* 깨진 행은 건너뛴다 */ }
+    }
+    const snap = await this.todaySnap();
+    if (snap && snap.date >= period.from && snap.date <= period.to && snap.visit !== undefined && !seen.has(snap.date)) {
+      sum += snap.visit;
+      found = true;
+    }
+    return found ? sum : null;
   }
 
   async summary(period: { from: string; to: string }) {
@@ -93,6 +147,7 @@ export class DashboardQuery {
     const search = totals.reduce((a, t) => a + t.search, 0);
     return {
       from: period.from, to: period.to, totalVisits: visits, searchVisits: search,
+      totalBlogVisits: await this.totalBlogVisits(period),
       searchRatio: visits === 0 ? 0 : (search * 100) / visits,
       collectedDays: totals.length, totalDays: daysBetween(period.from, period.to) + 1,
       latestDate: await this.latestReferrer(),
@@ -114,12 +169,24 @@ export class DashboardQuery {
     const total = (await this.summary(period)).totalVisits;
     const rows = await this.sql.query(
       `SELECT referrer_name, search_engine, SUM(visits) AS visits FROM referrer_daily
-       WHERE stat_date BETWEEN ? AND ? GROUP BY referrer_name, search_engine
-       ORDER BY SUM(visits) DESC, referrer_name LIMIT ?`, [period.from, period.to, size]);
-    return rows.map((r) => ({
-      name: String(r.referrer_name), searchEngine: Number(r.search_engine) === 1, visits: Number(r.visits),
-      ratio: total === 0 ? 0 : (Number(r.visits) * 100) / total,
-    }));
+       WHERE stat_date BETWEEN ? AND ? GROUP BY referrer_name, search_engine`, [period.from, period.to]);
+    const by = new Map<string, { name: string; searchEngine: boolean; visits: number }>();
+    const addRef = (name: string, searchEngine: boolean, visits: number) => {
+      const k = name + '\u0000' + (searchEngine ? '1' : '0');
+      const cur = by.get(k) ?? { name, searchEngine, visits: 0 };
+      cur.visits += visits;
+      by.set(k, cur);
+    };
+    for (const r of rows) addRef(String(r.referrer_name), Number(r.search_engine) === 1, Number(r.visits));
+    const snap = await this.todayForPeriod(period);
+    if (snap) for (const r of snap.rows) addRef(r.referrer, r.searchEngine, r.visits);
+    return [...by.values()]
+      .sort((a, b) => b.visits - a.visits || cmp(a.name, b.name))
+      .slice(0, size)
+      .map((r) => ({
+        name: r.name, searchEngine: r.searchEngine, visits: r.visits,
+        ratio: total === 0 ? 0 : (r.visits * 100) / total,
+      }));
   }
 
   async queries(period: { from: string; to: string }, limit: number) {
@@ -128,16 +195,16 @@ export class DashboardQuery {
       'SELECT stat_date, referrer_name, search_query, visits FROM search_query_daily WHERE stat_date BETWEEN ? AND ?',
       [period.from, period.to]);
     const by = new Map<string, { visits: number; dates: Set<string>; sources: Map<string, number> }>();
-    for (const r of rows) {
-      const q = String(r.search_query);
+    const addQ = (date: string, src: string, q: string, v: number) => {
       let a = by.get(q);
       if (!a) by.set(q, (a = { visits: 0, dates: new Set(), sources: new Map() }));
-      const v = Number(r.visits);
       a.visits += v;
-      a.dates.add(String(r.stat_date));
-      const src = String(r.referrer_name);
+      a.dates.add(date);
       a.sources.set(src, (a.sources.get(src) ?? 0) + v);
-    }
+    };
+    for (const r of rows) addQ(String(r.stat_date), String(r.referrer_name), String(r.search_query), Number(r.visits));
+    const snap = await this.todayForPeriod(period);
+    if (snap) for (const q of snap.queries) addQ(q.date, q.referrer, q.query, q.visits);
     const total = [...by.values()].reduce((s, a) => s + a.visits, 0);
     const sorted = [...by.entries()]
       .sort(([qa, a], [qb, b]) => b.visits - a.visits || cmp(qa, qb))
@@ -189,6 +256,11 @@ export class DashboardQuery {
       'SELECT stat_date, referrer_name, url AS text, visits FROM referrer_url_daily WHERE stat_date BETWEEN ? AND ?', [from, to]);
     const qRows = await this.sql.query(
       'SELECT stat_date, referrer_name, search_query AS text, visits FROM search_query_daily WHERE stat_date BETWEEN ? AND ?', [from, to]);
+    const snap = await this.todayForPeriod(period);
+    if (snap) {
+      const extra = snapRows(snap);
+      return this.buildDetails(from, to, [...refRows, ...extra.ref], [...urlRows, ...extra.url], [...qRows, ...extra.query]);
+    }
     return this.buildDetails(from, to, refRows, urlRows, qRows);
   }
 
@@ -283,8 +355,10 @@ export class DashboardQuery {
     const rows = await this.sql.query(
       'SELECT url, SUM(visits) AS visits FROM referrer_url_daily WHERE stat_date BETWEEN ? AND ? GROUP BY url',
       [period.from, period.to]);
-    return buildPlaceQueries(rows.map((r) => ({ url: String(r.url), visits: Number(r.visits) })),
-      await getSetting(this.sql, 'blog_id'));
+    const combined = rows.map((r) => ({ url: String(r.url), visits: Number(r.visits) }));
+    const snap = await this.todayForPeriod(period);
+    if (snap) for (const u of snap.urls) combined.push({ url: u.url, visits: u.visits });
+    return buildPlaceQueries(combined, await getSetting(this.sql, 'blog_id'));
   }
 
   // ---- 검색어 변화 (KeywordTrendController) ----

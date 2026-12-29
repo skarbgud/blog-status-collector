@@ -79,10 +79,11 @@ export interface CollectorDeps {
   manual?: boolean;
   /** 0보다 크면 어제부터 거슬러 이 일수만큼은 이미 받았어도 다시 받아 덮어쓴다(1~REFETCH_MAX_DAYS). */
   refetchDays?: number;
+  /** 다른 블로그 계정이 로그인돼 있을 때 호출해 그 계정의 DB로 전환한다. 없으면 기존처럼 수집을 멈춘다. */
+  switchAccount?(blogId: string): Promise<Sql>;
 }
 
 export async function runCollection(deps: CollectorDeps): Promise<RunReport> {
-  const { sql } = deps;
   const now = deps.now ?? new Date();
   const log: JobLog = deps.log ?? (() => {});
   const today = kstDate(0, now);
@@ -94,6 +95,8 @@ export async function runCollection(deps: CollectorDeps): Promise<RunReport> {
     log('info', '[' + outcome + '] ' + message);
     return report;
   };
+
+  let sql = deps.sql;
 
   // ---- 요청 없이 판단 ----
   if (kstHour(now) < READY_HOUR_KST) {
@@ -112,19 +115,58 @@ export async function runCollection(deps: CollectorDeps): Promise<RunReport> {
   if (!deps.manual && failedAt && now.getTime() - Date.parse(failedAt) < LOGIN_RETRY_MS) {
     return finish('login-backoff', '최근 로그인 확인에 실패해 잠시 쉽니다. 네이버에 로그인한 뒤 "지금 수집"을 누르세요.');
   }
-  const cap = Number((await getSetting(sql, S.dailyCap)) ?? DEFAULT_DAILY_CAP);
+  let cap = Number((await getSetting(sql, S.dailyCap)) ?? DEFAULT_DAILY_CAP);
   const usedToday = Number((await sql.query('SELECT COALESCE(SUM(requests), 0) AS n FROM run_log WHERE kst_date = ?', [today]))[0]?.n ?? 0);
   const remaining = hasCap(cap) ? cap - usedToday : Number.POSITIVE_INFINITY;
   if (remaining <= 0) {
     return finish('cap-reached', '오늘 요청 상한(' + cap + '회)을 다 썼습니다. 내일 이어서 받습니다.');
   }
 
-  // ---- 요청하는 회차 ----
-  const runId = Number((await sql.query(
-    'INSERT INTO run_log (kst_date, trigger, started_at) VALUES (?, ?, ?) RETURNING id', [today, deps.trigger, iso]))[0]?.id);
+  // ---- 요청하는 회차 (계정 전환 전에 run_log를 쓰지 않는다: 전환 시 이전 계정 DB에 기록이 남지 않도록) ----
   const client = deps.makeClient(remaining);
+  let runId: number | null = null;
   try {
-    await collect(deps, client, today, log, report, finish);
+    // 로그인과 블로그 ID. baUserKey는 읽지 않고, 응답 원문도 저장하지 않는다.
+    const info = await client.request(USER_INFO_PATH, {}, '로그인 확인');
+    const blogId = info.status === 200 ? parseBlogId(info.body) : null;
+    if (!blogId) {
+      if (info.status !== 200) throw new HttpStatusError(info.status, '로그인 확인');
+      throw new SessionExpiredError('로그인 정보 없음');
+    }
+    const bound = await getSetting(sql, S.blogId);
+    let switched = false;
+    if (bound !== null && bound !== blogId) {
+      if (!deps.switchAccount) {
+        await setSetting(sql, S.otherAccount, new Date().toISOString());
+        runId = Number((await sql.query(
+          'INSERT INTO run_log (kst_date, trigger, started_at) VALUES (?, ?, ?) RETURNING id', [today, deps.trigger, iso]))[0]?.id);
+        finish('other-account', '처음 수집한 블로그와 다른 계정으로 로그인돼 있어 받지 않습니다.');
+        return report;
+      }
+      sql = await deps.switchAccount(blogId);
+      switched = true;
+      log('info', '[블로그] 로그인된 계정으로 대시보드 저장소를 전환했습니다.');
+    }
+    await deleteSetting(sql, S.loginFailedAt);
+    await deleteSetting(sql, S.otherAccount);
+    if ((await getSetting(sql, S.blogId)) === null) {
+      await setSetting(sql, S.blogId, blogId);
+      log('info', '[블로그] 이 계정의 저장소를 지금 로그인한 블로그에 묶었습니다.');
+    }
+    // 다른 계정 DB로 전환했으면 그 DB의 하루 요청 상한도 다시 확인한다.
+    if (switched) {
+      cap = Number((await getSetting(sql, S.dailyCap)) ?? DEFAULT_DAILY_CAP);
+      const switchedUsed = Number((await sql.query('SELECT COALESCE(SUM(requests), 0) AS n FROM run_log WHERE kst_date = ?', [today]))[0]?.n ?? 0);
+      if (hasCap(cap) && cap - switchedUsed <= 0) {
+        runId = Number((await sql.query(
+          'INSERT INTO run_log (kst_date, trigger, started_at) VALUES (?, ?, ?) RETURNING id', [today, deps.trigger, iso]))[0]?.id);
+        finish('cap-reached', '오늘 요청 상한(' + cap + '회)을 다 썼습니다. 내일 이어서 받습니다.');
+        return report;
+      }
+    }
+    runId = Number((await sql.query(
+      'INSERT INTO run_log (kst_date, trigger, started_at) VALUES (?, ?, ?) RETURNING id', [today, deps.trigger, iso]))[0]?.id);
+    await collect(sql, deps, client, today, log, report, finish);
   } catch (e) {
     if (e instanceof SessionExpiredError) {
       await setSetting(sql, S.loginFailedAt, iso);
@@ -138,6 +180,10 @@ export async function runCollection(deps: CollectorDeps): Promise<RunReport> {
     }
   } finally {
     report.requests = client.requestsUsed;
+    if (runId === null) {
+      runId = Number((await sql.query(
+        'INSERT INTO run_log (kst_date, trigger, started_at) VALUES (?, ?, ?) RETURNING id', [today, deps.trigger, iso]))[0]?.id);
+    }
     await sql.query('UPDATE run_log SET finished_at = ?, requests = ?, outcome = ?, message = ? WHERE id = ?',
       [new Date().toISOString(), report.requests, report.outcome, report.message, runId]);
     await sql.query('DELETE FROM raw_response WHERE fetched_at < ?', [addDays(today, -RAW_KEEP_DAYS)]);
@@ -145,28 +191,8 @@ export async function runCollection(deps: CollectorDeps): Promise<RunReport> {
   return report;
 }
 
-async function collect(deps: CollectorDeps, client: StatClient, today: string, log: JobLog, report: RunReport,
+async function collect(sql: Sql, deps: CollectorDeps, client: StatClient, today: string, log: JobLog, report: RunReport,
   finish: (o: Outcome, m: string) => RunReport): Promise<void> {
-  const { sql } = deps;
-
-  // 로그인과 블로그 ID. baUserKey는 읽지 않고, 응답 원문도 저장하지 않는다.
-  const info = await client.request(USER_INFO_PATH, {}, '로그인 확인');
-  const blogId = info.status === 200 ? parseBlogId(info.body) : null;
-  if (!blogId) {
-    if (info.status !== 200) throw new HttpStatusError(info.status, '로그인 확인');
-    throw new SessionExpiredError('로그인 정보 없음');
-  }
-  await deleteSetting(sql, S.loginFailedAt);
-  const bound = await getSetting(sql, S.blogId);
-  if (bound === null) {
-    await setSetting(sql, S.blogId, blogId);
-    log('info', '[블로그] 이 확장을 지금 로그인한 블로그에 묶었습니다.');
-  } else if (bound !== blogId) {
-    await setSetting(sql, S.otherAccount, new Date().toISOString());
-    finish('other-account', '처음 수집한 블로그와 다른 계정으로 로그인돼 있어 받지 않습니다.');
-    return;
-  }
-
   const http = recording(client, sql);
   const store = new SqlMetricStore(sql);
   const repaired = await store.repairMarkers();

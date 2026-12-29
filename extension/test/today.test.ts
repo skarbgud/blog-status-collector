@@ -40,6 +40,11 @@ function server(blogId = 'me') {
                 : { date: [date, date], cv: [2, 1], cv_p: [66.7, 33.3], referrerUrl: ['https://example.com/a', 'https://m.blog.naver.com/FeedList.naver'] };
               return json({ statusCode: 200, result: { statDataList: [{ dataId: 'refererDetail', data: { rows } }] } });
             }
+            if (url.pathname === '/api/blog/visit/visit') {
+              return json({ statusCode: 200, result: { statDataList: [
+                { dataId: 'visit', data: { rows: { date: [date], visit: [66] } } },
+              ] } });
+            }
             return new Response(null, { status: 404 });
           },
         }),
@@ -63,7 +68,8 @@ test('오늘 유입: 받은 값을 한 벌만 저장하고, 확정 표에는 넣
   assert.equal(snap.queries.length, 1);
   assert.equal(snap.urls.length, 2);
   assert.equal(snap.urlsComplete, true);
-  assert.equal(srv.urls.length, 4, '로그인 확인 + 합계 + 검색어 1 + 상세 URL 1');
+  assert.equal(snap.visit, 66);
+  assert.equal(srv.urls.length, 5, '로그인 확인 + 합계 + 검색어 1 + 상세 URL 1 + 오늘 방문수 1');
   for (const t of ['referrer_daily', 'search_query_daily', 'referrer_url_daily']) {
     assert.equal(Number((await sql.query('SELECT COUNT(*) AS n FROM ' + t))[0]?.n), 0, t + '는 비어 있어야 함');
   }
@@ -106,7 +112,7 @@ test('오늘 유입: 요청 수는 오늘 사용량에 들어가지만 팝업의
   const sql = await db();
   await refreshToday(server().deps(sql));
   const st = await readStatus(sql, TODAY);
-  assert.equal(st.todayRequests, 4);
+  assert.equal(st.todayRequests, 5);
   assert.equal(st.lastRun, null);
 });
 
